@@ -32,6 +32,9 @@ interface AttachedMediaPipeline {
   fallbackMidGain: GainNode | null;
   musicLikelihoodBias: number;
   stereoSideRatio: number;
+  prevSubBassAvg: number;
+  prevHighPercAvg: number;
+  rhythmicFluxScore: number;
   instrumentConfidence: number;
   timerId: number | null;
   cleanupListeners: () => void;
@@ -126,27 +129,28 @@ class SiratVocalIsolatorProcessor extends AudioWorkletProcessor {
         continue;
       }
 
-      // Masque de Wiener vocal : atténue automatiquement les passages dominés par les instruments latéraux ou nappes basses
+      // Masque de Wiener vocal renforcé (efficace sur musique rythmique/danse, synthés et basses)
       const v2 = this.envMidVoice * this.envMidVoice;
       const s2 = this.envSideVoice * this.envSideVoice;
       const l2 = this.envLowPad * this.envLowPad;
-      const rawMask = v2 / (v2 + 1.65 * s2 + 0.55 * l2 + 1e-8);
-      const minFloor = 1.0 - 0.84 * strength;
+      const rawMask = v2 / (v2 + 2.25 * s2 + 0.85 * l2 + 1e-8);
+      const minFloor = 1.0 - 0.9 * strength;
       const wienerMask = Math.max(minFloor, Math.min(1.0, rawMask));
 
-      // Suppression de la composante instrumentale latérale et des basses résiduelles
-      const cleanLow = midLow * (1.0 - 0.88 * strength) * wienerMask;
+      // Suppression de la composante instrumentale latérale, des kicks et des basses de danse
+      const cleanLow = midLow * (1.0 - 0.94 * strength) * wienerMask;
       const cleanVoice = midVoice * wienerMask;
-      const residualSide = side * (1.0 - 0.96 * strength);
+      const residualSide = side * (1.0 - 0.98 * strength);
 
       // Reconstruction douce avec limitation anti-saturation
       let isolatedL = cleanVoice + cleanLow + residualSide;
       let isolatedR = cleanVoice + cleanLow - residualSide;
 
-      // Léger recentrage sur les deux canaux pour la clarté vocale
+      // Recentrage sur les deux canaux pour isoler la voix au premier plan
       const monoCore = cleanVoice + cleanLow;
-      isolatedL = monoCore * (0.85 * strength) + isolatedL * (1.0 - 0.85 * strength);
-      isolatedR = monoCore * (0.85 * strength) + isolatedR * (1.0 - 0.85 * strength);
+      const centerWeight = 0.94 * strength;
+      isolatedL = monoCore * centerWeight + isolatedL * (1.0 - centerWeight);
+      isolatedR = monoCore * centerWeight + isolatedR * (1.0 - centerWeight);
 
       const mixedL = l * (1.0 - strength) + isolatedL * strength;
       const mixedR = r * (1.0 - strength) + isolatedR * strength;
@@ -252,7 +256,7 @@ function estimateMusicLikelihoodBias(hint?: MediaContentHint): number {
   const text = `${hint.title || ""} ${hint.description || ""} ${hint.channel || ""} ${(hint.categories || []).join(" ")}`.toLowerCase();
 
   const hasExplicitMusicHints =
-    /\b(instrument|instruments|musique|music|soundtrack|ost|background music|nasheed|anachid|orchestra|piano|guitar|guitare|oud|violin|violon|drums|percussion|remix|beat|karaoke|générique)\b/i.test(
+    /\b(instrument|instruments|musique|music|danse|dance|edm|house|techno|electro|trap|club|dj|pop|soundtrack|ost|background music|nasheed|anachid|orchestra|piano|guitar|guitare|oud|violin|violon|drums|percussion|remix|beat|karaoke|générique)\b/i.test(
       text
     );
   if (hasExplicitMusicHints) {
@@ -321,16 +325,16 @@ function runAcousticInstrumentDetectionTick(pipeline: AttachedMediaPipeline) {
   for (let i = 1; i < binCount; i++) {
     const hz = i * hzPerBin;
     const val = freqData[i];
-    if (hz >= 32 && hz <= 118) {
+    if (hz >= 32 && hz <= 150) {
       subBassSum += val;
       subBassCount++;
-    } else if (hz > 118 && hz <= 240) {
+    } else if (hz > 150 && hz <= 270) {
       lowMidSum += val;
       lowMidCount++;
-    } else if (hz >= 280 && hz <= 3400) {
+    } else if (hz >= 290 && hz <= 3400) {
       vocalSum += val;
       vocalCount++;
-    } else if (hz >= 5400 && hz <= 15000) {
+    } else if (hz >= 4600 && hz <= 15000) {
       highPercSum += val;
       highPercCount++;
     }
@@ -347,53 +351,63 @@ function runAcousticInstrumentDetectionTick(pipeline: AttachedMediaPipeline) {
     return;
   }
 
-  const subBassRatio = subBassAvg / (vocalAvg + 12);
-  const lowMidRatio = lowMidAvg / (vocalAvg + 12);
-  const highPercRatio = highPercAvg / (vocalAvg + 12);
+  // Détection de flux rythmique (kicks de danse, claps, charlestons répétitifs)
+  const subJump = Math.max(0, subBassAvg - pipeline.prevSubBassAvg);
+  const highJump = Math.max(0, highPercAvg - pipeline.prevHighPercAvg);
+  pipeline.prevSubBassAvg = subBassAvg;
+  pipeline.prevHighPercAvg = highPercAvg;
+  const beatImpulse = Math.min(1, (subJump + highJump) / 55);
+  pipeline.rhythmicFluxScore = pipeline.rhythmicFluxScore * 0.82 + beatImpulse * 0.18;
+
+  const subBassRatio = subBassAvg / (vocalAvg + 10);
+  const lowMidRatio = lowMidAvg / (vocalAvg + 10);
+  const highPercRatio = highPercAvg / (vocalAvg + 10);
   const stereoSide = pipeline.stereoSideRatio;
 
-  // Score instantané d'activité instrumentale (0 -> 1)
-  let instantScore = pipeline.musicLikelihoodBias * 0.45;
-  if (stereoSide > 0.18) {
-    instantScore += Math.min(0.65, (stereoSide - 0.18) * 1.45);
+  // Score instantané d'activité instrumentale / musique de danse (0 -> 1)
+  let instantScore = pipeline.musicLikelihoodBias * 0.45 + pipeline.rhythmicFluxScore * 0.65;
+  if (stereoSide > 0.16) {
+    instantScore += Math.min(0.7, (stereoSide - 0.16) * 1.55);
   }
-  if (subBassRatio > 0.38) {
-    instantScore += Math.min(0.55, (subBassRatio - 0.38) * 0.9);
+  if (subBassRatio > 0.34) {
+    instantScore += Math.min(0.6, (subBassRatio - 0.34) * 0.95);
   }
-  if (lowMidRatio > 0.62) {
-    instantScore += Math.min(0.35, (lowMidRatio - 0.62) * 0.6);
+  if (lowMidRatio > 0.58) {
+    instantScore += Math.min(0.4, (lowMidRatio - 0.58) * 0.65);
   }
-  if (highPercRatio > 0.28) {
-    instantScore += Math.min(0.4, (highPercRatio - 0.28) * 0.85);
+  if (highPercRatio > 0.24) {
+    instantScore += Math.min(0.45, (highPercRatio - 0.24) * 0.9);
   }
 
   const clampedScore = Math.max(0, Math.min(1, instantScore));
 
-  // Attaque rapide dès qu'un instrument démarre, relâchement doux pour éviter les coupures
-  const smoothing = clampedScore > pipeline.instrumentConfidence ? 0.35 : 0.08;
+  // Attaque très rapide dès qu'un beat ou instrument démarre, relâchement doux pour éviter les coupures
+  const smoothing = clampedScore > pipeline.instrumentConfidence ? 0.45 : 0.06;
   pipeline.instrumentConfidence += smoothing * (clampedScore - pipeline.instrumentConfidence);
 
   const activeStrength =
-    pipeline.instrumentConfidence >= 0.34
-      ? Math.min(0.96, (pipeline.instrumentConfidence - 0.22) * 1.25)
+    pipeline.instrumentConfidence >= 0.3
+      ? Math.min(1.0, (pipeline.instrumentConfidence - 0.18) * 1.3)
       : 0;
 
   const now = context.currentTime;
-  const rampEnd = now + 0.12;
+  const rampEnd = now + 0.1;
 
-  // 1. Coupure passe-haut 24 dB/oct : 20 Hz (transparent) -> 128 Hz (efface batterie, kicks et basses)
-  const targetHpFreq = 20 + activeStrength * 108;
-  subBassHp1.frequency.setTargetAtTime(targetHpFreq, now, 0.08);
-  subBassHp2.frequency.setTargetAtTime(targetHpFreq, now, 0.08);
+  // 1. Coupure passe-haut 24 dB/oct : 20 Hz (transparent) -> 148 Hz (efface kicks, beats de danse et basses)
+  const targetHpFreq = 20 + activeStrength * 128;
+  subBassHp1.frequency.setTargetAtTime(targetHpFreq, now, 0.07);
+  subBassHp2.frequency.setTargetAtTime(targetHpFreq, now, 0.07);
 
-  // 2. Atténuation des nappes/accords bas-médiums (~190 Hz)
-  lowMidDip.gain.setTargetAtTime(-7.5 * activeStrength, now, 0.08);
+  // 2. Atténuation des nappes/accords et synthés bas-médiums (~220 Hz)
+  lowMidDip.frequency.setTargetAtTime(220, now, 0.07);
+  lowMidDip.gain.setTargetAtTime(-9.0 * activeStrength, now, 0.07);
 
-  // 3. Atténuation des cymbales / charlestons / synthés aigus (> 5,2 kHz)
-  cymbalHighShelf.gain.setTargetAtTime(-11.5 * activeStrength, now, 0.08);
+  // 3. Atténuation des cymbales / claps / charlestons / synthés aigus (> 4,6 kHz)
+  cymbalHighShelf.frequency.setTargetAtTime(4600, now, 0.07);
+  cymbalHighShelf.gain.setTargetAtTime(-13.5 * activeStrength, now, 0.07);
 
-  // 4. Clarté et présence des formants vocaux (2,15 kHz)
-  vocalPresence.gain.setTargetAtTime(2.6 * activeStrength, now, 0.08);
+  // 4. Clarté et présence des formants vocaux (2,2 kHz)
+  vocalPresence.gain.setTargetAtTime(2.8 * activeStrength, now, 0.07);
 
   // 5. Force de séparation Mid-Side & Wiener dans le processeur AudioWorklet
   if (workletNode) {
@@ -560,6 +574,9 @@ export function attachAutomaticInstrumentRemoval(
         fallbackMidGain,
         musicLikelihoodBias: estimateMusicLikelihoodBias(hint),
         stereoSideRatio: 0,
+        prevSubBassAvg: 0,
+        prevHighPercAvg: 0,
+        rhythmicFluxScore: 0,
         instrumentConfidence: 0,
         timerId: null,
         cleanupListeners: () => {},

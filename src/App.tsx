@@ -133,6 +133,7 @@ function AuthScreen() {
     resetPasswordWithEmail,
     openEmailSyncModal,
     loading,
+    authActionLoading,
     authError,
     clearAuthError,
   } = useAuth();
@@ -310,12 +311,24 @@ function AuthScreen() {
         )}
 
         {authError && (
-          <div className="p-3 rounded-2xl bg-red-950/60 border border-red-500/40 text-red-200 text-xs text-left flex items-center justify-between gap-3 animate-fadeIn shadow-lg">
-            <p className="leading-relaxed flex-1">
-              {authError.includes("console Google Firebase") || authError.includes("operation-not-allowed")
-                ? "Le mot de passe ou l'adresse email est incorrect, ou le compte n'est pas encore enregistré dans Google."
-                : authError}
-            </p>
+          <div className="p-3.5 rounded-2xl bg-red-950/70 border border-red-500/45 text-red-100 text-xs text-left flex items-start justify-between gap-3 animate-fadeIn shadow-lg">
+            <div className="flex-1 space-y-2">
+              <p className="leading-relaxed">{authError}</p>
+              {typeof window !== "undefined" &&
+                window.self !== window.top &&
+                (authError.includes("nouvel onglet") ||
+                  authError.includes("pop-up") ||
+                  authError.includes("aperçu")) && (
+                  <a
+                    href={window.location.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white text-black font-bold text-[11px] hover:bg-zinc-200 transition-colors"
+                  >
+                    Ouvrir dans un nouvel onglet
+                  </a>
+                )}
+            </div>
             <button
               onClick={clearAuthError}
               className="text-red-400 hover:text-white text-xs px-2 py-1 rounded-lg bg-red-900/30 flex-shrink-0 transition-colors"
@@ -332,7 +345,7 @@ function AuthScreen() {
             {/* 1. Mode d'invitation (Session isolée) */}
             <button
               onClick={() => enterInvitationMode()}
-              disabled={loading || emailLoading}
+              disabled={loading || authActionLoading || emailLoading}
               className="flex flex-col items-center justify-center gap-1 py-3 px-2 rounded-2xl bg-gradient-to-b from-emerald-300 to-emerald-500 hover:from-emerald-200 hover:to-emerald-400 text-zinc-950 font-bold transition-all shadow-[0_6px_16px_rgba(16,185,129,0.4),inset_0_1.5px_1px_rgba(255,255,255,0.6)] hover:-translate-y-1 hover:shadow-[0_12px_24px_rgba(16,185,129,0.5)] active:translate-y-0.5 active:scale-95 disabled:opacity-50 text-center cursor-pointer"
               title="Accéder sans compte en Mode d'invitation isolé"
             >
@@ -352,7 +365,7 @@ function AuthScreen() {
                   openEmailSyncModal();
                 }
               }}
-              disabled={loading || emailLoading}
+              disabled={loading || authActionLoading || emailLoading}
               className="flex flex-col items-center justify-center gap-1 py-3 px-2 rounded-2xl bg-emerald-400/20 hover:bg-emerald-400/30 border border-emerald-300/40 text-emerald-200 font-bold transition-all backdrop-blur-xl shadow-[0_6px_16px_rgba(0,0,0,0.4),inset_0_1px_1px_rgba(167,243,208,0.35)] hover:-translate-y-1 hover:border-emerald-300/60 hover:shadow-[0_12px_24px_rgba(16,185,129,0.3)] active:translate-y-0.5 active:scale-95 disabled:opacity-50 text-center cursor-pointer"
               title="Entrer avec votre adresse email"
             >
@@ -365,9 +378,9 @@ function AuthScreen() {
 
             {/* 3. Connexion Google - Élevé avec relief 3D au survol */}
             <button
-              onClick={signInWithGoogle}
-              disabled={loading || emailLoading}
-              className="flex flex-col items-center justify-center gap-1 py-3 px-2 rounded-2xl bg-white hover:bg-zinc-50 text-black font-bold transition-all shadow-[0_8px_20px_rgba(0,0,0,0.5),inset_0_1.5px_1px_rgba(255,255,255,0.9),0_0_12px_rgba(255,255,255,0.2)] hover:-translate-y-1.5 hover:shadow-[0_16px_32px_rgba(0,0,0,0.65),0_0_20px_rgba(251,191,36,0.35)] active:translate-y-0.5 active:scale-95 disabled:opacity-50 text-center cursor-pointer border border-white/40"
+              onClick={() => signInWithGoogle()}
+              disabled={loading || authActionLoading || emailLoading}
+              className="flex flex-col items-center justify-center gap-1 py-3 px-2 rounded-2xl bg-white hover:bg-zinc-50 text-black font-bold transition-all shadow-[0_8px_20px_rgba(0,0,0,0.5),inset_0_1.5px_1px_rgba(255,255,255,0.9),0_0_12px_rgba(255,255,255,0.2)] hover:-translate-y-1.5 hover:shadow-[0_16px_32px_rgba(0,0,0,0.65),0_0_20px_rgba(251,191,36,0.35)] active:translate-y-0.5 active:scale-95 disabled:opacity-60 text-center cursor-pointer border border-white/40"
               title="Connexion avec votre compte Google"
               style={{ transformStyle: "preserve-3d" }}
             >
@@ -398,7 +411,7 @@ function AuthScreen() {
             {/* 4. Synchronisation Apple */}
             <button
               onClick={() => signInWithApple()}
-              disabled={loading || emailLoading}
+              disabled={loading || authActionLoading || emailLoading}
               className="flex flex-col items-center justify-center gap-1 py-3 px-2 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/25 text-white font-bold transition-all backdrop-blur-xl shadow-[0_6px_16px_rgba(0,0,0,0.4),inset_0_1px_1px_rgba(255,255,255,0.25)] hover:-translate-y-1 hover:shadow-[0_12px_24px_rgba(0,0,0,0.5)] active:translate-y-0.5 active:scale-95 disabled:opacity-50 text-center cursor-pointer"
               title="Synchronisation avec votre identifiant Apple / iCloud"
             >

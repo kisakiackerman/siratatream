@@ -218,7 +218,7 @@ export default function ProfileMenu({
               {!firebaseUser && userSpace?.provider !== "apple" && (
                 <div className="pt-1 grid grid-cols-2 gap-1.5">
                   <button
-                    onClick={() => handleAction(signInWithGoogle)}
+                    onClick={() => handleAction(() => signInWithGoogle())}
                     className="flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-semibold text-white bg-white/10 hover:bg-white/20 rounded-xl transition-colors border border-white/15"
                     title="Connexion Google"
                   >

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, createContext, useContext, type ReactNode } from "react";
+import { useState, useEffect, useCallback, useRef, createContext, useContext, type ReactNode } from "react";
 import { Loader2, Mail, Lock, Eye, EyeOff, CheckCircle2, ShieldCheck, KeyRound, Cloud, X } from "lucide-react";
 import {
   auth,
@@ -157,6 +157,7 @@ type AuthContextValue = {
   user: User | any | null;
   firebaseUser: User | null;
   loading: boolean;
+  authActionLoading: boolean;
   isGuest: boolean;
   isInvitationMode: boolean;
   isCreator: boolean;
@@ -169,7 +170,7 @@ type AuthContextValue = {
   confirmCurrentAccountForSharedLink: () => void;
   switchAccountForSharedLink: () => Promise<void>;
   enterInvitationMode: () => Promise<void>;
-  signInWithGoogle: (customGoogleEmail?: string | React.MouseEvent<any> | any) => Promise<void>;
+  signInWithGoogle: () => Promise<void>;
   signInWithGoogleRedirect: () => Promise<void>;
   signInWithApple: (customIcloudEmail?: string | React.MouseEvent<any> | any) => Promise<void>;
   signInWithEmail: (email: string, password?: string, isSignUp?: boolean, displayName?: string) => Promise<void>;
@@ -192,9 +193,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | any | null>(null);
   const [userSpace, setUserSpace] = useState<UserPersonalSpace | null>(null);
   const [loading, setLoading] = useState(true);
+  const [authActionLoading, setAuthActionLoading] = useState(false);
   const [isGuest, setIsGuest] = useState(false);
   const [isInvitationMode, setIsInvitationMode] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const syncInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
 
   const [pendingSharedTarget, setPendingSharedTarget] = useState<SharedLinkTarget | null>(() => {
     if (typeof window === "undefined") return null;
@@ -253,155 +256,198 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       KNOWN_CREATOR_EMAILS.map((e) => e.toLowerCase().trim()).includes(currentUserEmail)
   );
 
-  // Initialize or load Firestore User Space strictly isolated by verified fbUser.uid
+  // Initialize or load Firestore User Space strictly isolated by verified fbUser.uid (deduplicated against concurrent triggers)
   const syncUserSpace = useCallback(async (fbUser: User | any, providerType: "google" | "apple" | "guest" | "email" = "google") => {
-    const userEmail = fbUser.email || "";
-    const isEmailCreator =
-      Boolean(fbUser.emailVerified) &&
-      KNOWN_CREATOR_EMAILS.map((e) => e.toLowerCase()).includes(userEmail.toLowerCase());
-    const accountStartName = getAccountStartingName(fbUser);
-    const fallbackDisplayName =
-      fbUser.displayName?.trim() ||
-      accountStartName ||
-      (providerType === "apple" ? "Utilisateur Apple" : "Utilisateur");
-    const fallbackSpace: UserPersonalSpace = {
-      userId: fbUser.uid,
-      email: userEmail,
-      displayName: fallbackDisplayName,
-      photoURL: fbUser.photoURL || undefined,
-      provider: providerType,
-      isCreator: isEmailCreator,
-      myList: [],
-      history: [],
-      notes: [],
-      folders: [],
-      preferences: { theme: "dark", autoNext: true, notifications: true },
-    };
-
-    // Immediately clear stale previous account state before reading this UID's cache
-    setUserSpace(fallbackSpace);
-
-    // Read cached space strictly matching fbUser.uid
-    try {
-      const cached = localStorage.getItem(`nexstream_space_${fbUser.uid}`);
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (parsed && parsed.userId === fbUser.uid) {
-          setUserSpace({
-            ...fallbackSpace,
-            ...parsed,
-            userId: fbUser.uid,
-            email: userEmail || parsed.email || "",
-            provider: providerType,
-            isCreator: isEmailCreator,
-          });
-        }
-      }
-    } catch {
-      setUserSpace(fallbackSpace);
+    const syncKey = `${fbUser.uid}:${providerType}`;
+    const existingSync = syncInFlightRef.current.get(syncKey);
+    if (existingSync) {
+      return existingSync;
     }
 
-    // Informer le Gardien IA de la session active
-    autonomousAIGuardian.updateClientContext({
-      userId: fbUser.uid,
-      email: userEmail,
-      provider: providerType,
-      isGuest: false,
-    });
+    const syncTask = (async () => {
+      const userEmail = (fbUser.email || "").slice(0, 300);
+      const isEmailCreator =
+        Boolean(fbUser.emailVerified) &&
+        KNOWN_CREATOR_EMAILS.map((e) => e.toLowerCase()).includes(userEmail.toLowerCase());
+      const accountStartName = getAccountStartingName(fbUser);
+      const safeDisplayName = (
+        fbUser.displayName?.trim() ||
+        accountStartName ||
+        (providerType === "apple" ? "Utilisateur Apple" : "Utilisateur")
+      ).slice(0, 140);
+      const safePhotoURL = fbUser.photoURL ? String(fbUser.photoURL).slice(0, 990) : undefined;
 
-    try {
-      const userRef = doc(db, "users", fbUser.uid);
+      const fallbackSpace: UserPersonalSpace = {
+        userId: fbUser.uid,
+        email: userEmail,
+        displayName: safeDisplayName,
+        photoURL: safePhotoURL,
+        provider: providerType,
+        isCreator: isEmailCreator,
+        myList: [],
+        history: [],
+        notes: [],
+        folders: [],
+        preferences: { theme: "dark", autoNext: true, notifications: true },
+      };
 
-      // Strict 2.5s timeout for Firestore to prevent blocking the UI
-      const snap = await Promise.race([
-        getDoc(userRef),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Firestore sync timeout")), 2500)),
-      ]);
+      // Immediately clear stale previous account state before reading this UID's cache
+      setUserSpace(fallbackSpace);
 
-      if (snap.exists()) {
-        const rawData = snap.data();
-        const space: UserPersonalSpace = {
-          userId: fbUser.uid,
-          email: userEmail,
-          displayName: fbUser.displayName || rawData.displayName || accountStartName || (providerType === "apple" ? "Utilisateur Apple" : "Utilisateur"),
-          photoURL: fbUser.photoURL || rawData.photoURL || undefined,
-          provider: providerType,
-          isCreator: isEmailCreator,
-          myList: rawData.myList ? (typeof rawData.myList === "string" ? JSON.parse(rawData.myList) : rawData.myList) : [],
-          history: rawData.history ? (typeof rawData.history === "string" ? JSON.parse(rawData.history) : rawData.history) : [],
-          notes: rawData.notes ? (typeof rawData.notes === "string" ? JSON.parse(rawData.notes) : rawData.notes) : [],
-          folders: rawData.folders ? (typeof rawData.folders === "string" ? JSON.parse(rawData.folders) : rawData.folders) : [],
-          preferences: rawData.preferences ? (typeof rawData.preferences === "string" ? JSON.parse(rawData.preferences) : rawData.preferences) : { theme: "dark", autoNext: true },
-        };
-        setUserSpace(space);
-        try {
-          localStorage.setItem(`nexstream_space_${fbUser.uid}`, JSON.stringify(space));
-        } catch {
-          // ignore
-        }
-      } else {
-        // First-time user creation
-        const initialSpace: UserPersonalSpace = {
-          userId: fbUser.uid,
-          email: userEmail,
-          displayName: fbUser.displayName || accountStartName || (providerType === "apple" ? "Utilisateur Apple" : "Utilisateur"),
-          photoURL: fbUser.photoURL || undefined,
-          provider: providerType,
-          isCreator: isEmailCreator,
-          myList: [],
-          history: [],
-          notes: [],
-          folders: [],
-          preferences: { theme: "dark", autoNext: true, notifications: true },
-        };
-        Promise.race([
-          setDoc(userRef, {
-            userId: fbUser.uid,
-            email: userEmail,
-            displayName: initialSpace.displayName,
-            photoURL: fbUser.photoURL || "",
-            provider: providerType,
-            isCreator: isEmailCreator,
-            myList: JSON.stringify([]),
-            history: JSON.stringify([]),
-            notes: JSON.stringify([]),
-            folders: JSON.stringify([]),
-            preferences: JSON.stringify(initialSpace.preferences),
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          }),
-          new Promise<void>((resolve) => setTimeout(resolve, 2000)),
-        ]).catch((e) => handleFirestoreError(e, OperationType.CREATE, `users/${fbUser.uid}`));
-
-        setUserSpace(initialSpace);
-        try {
-          localStorage.setItem(`nexstream_space_${fbUser.uid}`, JSON.stringify(initialSpace));
-        } catch {
-          // ignore
-        }
-      }
-    } catch (e) {
-      handleFirestoreError(e, OperationType.GET, `users/${fbUser.uid}`);
-      const localKey = `nexstream_space_${fbUser.uid}`;
-      const localData = localStorage.getItem(localKey);
-
-      if (localData) {
-        try {
-          const parsed = JSON.parse(localData);
+      // Read cached space strictly matching fbUser.uid
+      try {
+        const cached = localStorage.getItem(`nexstream_space_${fbUser.uid}`);
+        if (cached) {
+          const parsed = JSON.parse(cached);
           if (parsed && parsed.userId === fbUser.uid) {
             setUserSpace({
               ...fallbackSpace,
               ...parsed,
               userId: fbUser.uid,
+              email: userEmail || parsed.email || "",
+              provider: providerType,
               isCreator: isEmailCreator,
             });
-            return;
           }
-        } catch {
-          // ignore
         }
+      } catch {
+        setUserSpace(fallbackSpace);
       }
-      setUserSpace(fallbackSpace);
+
+      // Informer le Gardien IA de la session active
+      autonomousAIGuardian.updateClientContext({
+        userId: fbUser.uid,
+        email: userEmail,
+        provider: providerType,
+        isGuest: false,
+      });
+
+      try {
+        const userRef = doc(db, "users", fbUser.uid);
+
+        // Strict 3.5s timeout for Firestore to prevent blocking the UI
+        const snap = await Promise.race([
+          getDoc(userRef),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Firestore sync timeout")), 3500)),
+        ]);
+
+        if (snap.exists()) {
+          const rawData = snap.data();
+          const resolvedDisplayName = (
+            fbUser.displayName ||
+            rawData.displayName ||
+            accountStartName ||
+            (providerType === "apple" ? "Utilisateur Apple" : "Utilisateur")
+          ).slice(0, 140);
+          const resolvedPhoto = (fbUser.photoURL || rawData.photoURL || "").slice(0, 990) || undefined;
+
+          const space: UserPersonalSpace = {
+            userId: fbUser.uid,
+            email: userEmail,
+            displayName: resolvedDisplayName,
+            photoURL: resolvedPhoto,
+            provider: providerType,
+            isCreator: isEmailCreator,
+            myList: rawData.myList ? (typeof rawData.myList === "string" ? JSON.parse(rawData.myList) : rawData.myList) : [],
+            history: rawData.history ? (typeof rawData.history === "string" ? JSON.parse(rawData.history) : rawData.history) : [],
+            notes: rawData.notes ? (typeof rawData.notes === "string" ? JSON.parse(rawData.notes) : rawData.notes) : [],
+            folders: rawData.folders ? (typeof rawData.folders === "string" ? JSON.parse(rawData.folders) : rawData.folders) : [],
+            preferences: rawData.preferences ? (typeof rawData.preferences === "string" ? JSON.parse(rawData.preferences) : rawData.preferences) : { theme: "dark", autoNext: true },
+          };
+          setUserSpace(space);
+          try {
+            localStorage.setItem(`nexstream_space_${fbUser.uid}`, JSON.stringify(space));
+          } catch {
+            // ignore
+          }
+
+          // Sync latest profile avatar/name from Google if updated (strictly using allowed update keys)
+          if (
+            (fbUser.displayName && fbUser.displayName.slice(0, 140) !== rawData.displayName) ||
+            (fbUser.photoURL && fbUser.photoURL.slice(0, 990) !== rawData.photoURL)
+          ) {
+            setDoc(
+              userRef,
+              {
+                displayName: resolvedDisplayName,
+                photoURL: resolvedPhoto || "",
+                updatedAt: new Date().toISOString(),
+              },
+              { merge: true }
+            ).catch((e) => handleFirestoreError(e, OperationType.UPDATE, `users/${fbUser.uid}`));
+          }
+        } else {
+          // First-time user creation
+          const initialSpace: UserPersonalSpace = {
+            userId: fbUser.uid,
+            email: userEmail,
+            displayName: safeDisplayName,
+            photoURL: safePhotoURL,
+            provider: providerType,
+            isCreator: isEmailCreator,
+            myList: [],
+            history: [],
+            notes: [],
+            folders: [],
+            preferences: { theme: "dark", autoNext: true, notifications: true },
+          };
+          const nowIso = new Date().toISOString();
+          await Promise.race([
+            setDoc(userRef, {
+              userId: fbUser.uid,
+              email: userEmail,
+              displayName: safeDisplayName,
+              photoURL: safePhotoURL || "",
+              provider: providerType,
+              isCreator: isEmailCreator,
+              myList: JSON.stringify([]),
+              history: JSON.stringify([]),
+              notes: JSON.stringify([]),
+              folders: JSON.stringify([]),
+              preferences: JSON.stringify(initialSpace.preferences),
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+            new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+          ]).catch((e) => handleFirestoreError(e, OperationType.CREATE, `users/${fbUser.uid}`));
+
+          setUserSpace(initialSpace);
+          try {
+            localStorage.setItem(`nexstream_space_${fbUser.uid}`, JSON.stringify(initialSpace));
+          } catch {
+            // ignore
+          }
+        }
+      } catch (e) {
+        handleFirestoreError(e, OperationType.GET, `users/${fbUser.uid}`);
+        const localKey = `nexstream_space_${fbUser.uid}`;
+        const localData = localStorage.getItem(localKey);
+
+        if (localData) {
+          try {
+            const parsed = JSON.parse(localData);
+            if (parsed && parsed.userId === fbUser.uid) {
+              setUserSpace({
+                ...fallbackSpace,
+                ...parsed,
+                userId: fbUser.uid,
+                isCreator: isEmailCreator,
+              });
+              return;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        setUserSpace(fallbackSpace);
+      }
+    })();
+
+    syncInFlightRef.current.set(syncKey, syncTask);
+    try {
+      await syncTask;
+    } finally {
+      syncInFlightRef.current.delete(syncKey);
     }
   }, []);
 
@@ -455,8 +501,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             await syncUserSpace(result.user, "google");
           }
         })
-        .catch(() => {
-          // Ignore harmless redirect state mismatch/storage errors
+        .catch((err: any) => {
+          const code = err?.code || "";
+          if (code === "auth/unauthorized-domain") {
+            const host = window.location.hostname;
+            setAuthError(`Le domaine « ${host} » n'est pas autorisé dans Firebase Authentication (Domaines autorisés).`);
+          } else if (code === "auth/account-exists-with-different-credential") {
+            setAuthError("Un compte existe déjà avec cette adresse email via une autre méthode (Email ou Apple).");
+          } else if (code === "auth/network-request-failed") {
+            setAuthError("Erreur réseau lors de la connexion Google Firebase.");
+          }
         });
     }
 
@@ -624,11 +678,53 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => unsubscribe();
   }, [syncUserSpace]);
 
-  // Google Login via Firebase Popup
+  // Helper to translate Firebase Google OAuth errors into actionable French messages
+  const formatGoogleAuthError = useCallback((err: any): string => {
+    const code = err?.code || "";
+    const host = typeof window !== "undefined" ? window.location.hostname : "";
+    const isInIframe = typeof window !== "undefined" && window.self !== window.top;
+
+    switch (code) {
+      case "auth/popup-closed-by-user":
+      case "auth/cancelled-popup-request":
+        return "Connexion Google annulée. Cliquez sur Google pour réessayer.";
+      case "auth/popup-blocked":
+        return isInIframe
+          ? "La fenêtre de connexion Google a été bloquée par votre navigateur. Autorisez les pop-ups pour ce site ou ouvrez l'application dans un nouvel onglet."
+          : "La fenêtre de connexion Google a été bloquée par votre navigateur. Veuillez autoriser les pop-ups pour continuer.";
+      case "auth/unauthorized-domain":
+        return `Le domaine « ${host || "actuel"} » n'est pas encore autorisé dans Firebase Console → Authentication → Domaines autorisés.`;
+      case "auth/operation-not-allowed":
+        return "La connexion Google n'est pas encore activée dans Firebase Console (Authentication → Méthode de connexion → Google).";
+      case "auth/account-exists-with-different-credential":
+      case "auth/credential-already-in-use":
+        return "Un compte existe déjà avec cette adresse email via une autre méthode (Email/mot de passe ou Apple). Connectez-vous avec cette méthode.";
+      case "auth/operation-not-supported-in-this-environment":
+      case "auth/web-storage-unsupported":
+        return isInIframe
+          ? "Le navigateur bloque le stockage dans cet aperçu intégré. Ouvrez l'application dans un nouvel onglet pour vous connecter avec Google."
+          : "Votre navigateur bloque les cookies ou le stockage local requis pour la connexion Google.";
+      case "auth/network-request-failed":
+        return "Impossible de joindre les serveurs Google Firebase. Vérifiez votre connexion internet et réessayez.";
+      case "auth/too-many-requests":
+        return "Trop de tentatives de connexion. Veuillez patienter quelques instants.";
+      case "auth/user-disabled":
+        return "Ce compte Google a été désactivé.";
+      case "auth/internal-error":
+        return isInIframe
+          ? "La fenêtre Google n'a pas pu s'ouvrir correctement dans cet aperçu. Autorisez les pop-ups ou ouvrez dans un nouvel onglet."
+          : "Erreur interne lors de la connexion Google Firebase. Vérifiez les bloqueurs de pop-up ou cookies tiers et réessayez.";
+      default:
+        return "Impossible de finaliser la connexion avec Google. Réessayez ou utilisez votre adresse email.";
+    }
+  }, []);
+
+  // Google Login via Firebase Popup (never tears down current UI while popup is open)
   const signInWithGoogle = useCallback(
     async () => {
-      setLoading(true);
+      setAuthActionLoading(true);
       setAuthError(null);
+      const isInIframe = typeof window !== "undefined" && window.self !== window.top;
       try {
         const res = await signInWithPopup(auth, googleProvider);
         if (res.user) {
@@ -663,24 +759,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } catch (err: any) {
         console.warn("Google sign-in notice:", err);
         const code = err?.code || "";
-        if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
-          setAuthError("Connexion Google annulée.");
-        } else if (code === "auth/popup-blocked") {
-          setAuthError("La fenêtre de connexion Google a été bloquée par votre navigateur. Veuillez autoriser les fenêtres contextuelles.");
-        } else if (code === "auth/unauthorized-domain") {
-          setAuthError("Ce domaine n'est pas encore autorisé dans Firebase Console → Authentication → Domaines autorisés.");
-        } else {
-          setAuthError("Le compte n'a pas été reconnu ou accepté par Google.");
+
+        // On top-level windows (mobile Safari, standalone PWA, custom domain), fall back to redirect when popup is blocked
+        if (
+          !isInIframe &&
+          (code === "auth/popup-blocked" || code === "auth/operation-not-supported-in-this-environment")
+        ) {
+          try {
+            await signInWithRedirect(auth, googleProvider);
+            return;
+          } catch (redirectErr: any) {
+            console.warn("Google redirect fallback failed:", redirectErr);
+            setAuthError(formatGoogleAuthError(redirectErr));
+            return;
+          }
         }
+
+        setAuthError(formatGoogleAuthError(err));
       } finally {
-        setLoading(false);
+        setAuthActionLoading(false);
       }
     },
-    [syncUserSpace]
+    [syncUserSpace, formatGoogleAuthError]
   );
 
   const openGoogleSyncModal = useCallback(() => {
-    signInWithGoogle();
+    void signInWithGoogle();
   }, [signInWithGoogle]);
 
   // Prefer popup inside iframes to prevent Google OAuth X-Frame-Options redirect errors
@@ -689,21 +793,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (isInIframe) {
       return signInWithGoogle();
     }
-    setLoading(true);
+    setAuthActionLoading(true);
     setAuthError(null);
     try {
       await signInWithRedirect(auth, googleProvider);
     } catch (err: any) {
       console.error("Google redirect sign-in error:", err);
-      setAuthError("Erreur de redirection Google. Veuillez utiliser la connexion par fenêtre contextuelle.");
-      setLoading(false);
+      setAuthError(formatGoogleAuthError(err));
+      setAuthActionLoading(false);
     }
-  }, [signInWithGoogle]);
+  }, [signInWithGoogle, formatGoogleAuthError]);
 
   // Apple Login via Firebase Apple OAuth (strictly authenticated)
   const signInWithApple = useCallback(
     async () => {
-      setLoading(true);
+      setAuthActionLoading(true);
       setAuthError(null);
       try {
         const res = await signInWithPopup(auth, appleProvider);
@@ -749,14 +853,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setAuthError("Le compte n'a pas été reconnu ou accepté par Apple.");
         }
       } finally {
-        setLoading(false);
+        setAuthActionLoading(false);
       }
     },
     [syncUserSpace]
   );
 
   const openAppleSyncModal = useCallback(() => {
-    signInWithApple();
+    void signInWithApple();
   }, [signInWithApple]);
 
   // Email Login & Registration via Google Firebase Authentication with password
@@ -775,7 +879,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         throw new Error("Le mot de passe doit comporter au moins 6 caractères.");
       }
 
-      setLoading(true);
+      setAuthActionLoading(true);
       setAuthError(null);
       try {
         // Ensure any previous session on this device is completely closed before signing into another account
@@ -865,7 +969,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setAuthError(msg);
         throw err;
       } finally {
-        setLoading(false);
+        setAuthActionLoading(false);
       }
     },
     [syncUserSpace]
@@ -953,7 +1057,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const enterInvitationMode = useCallback(async () => {
-    setLoading(true);
+    setAuthActionLoading(true);
     setAuthError(null);
     try {
       // Strictly sign out of any cached Firebase account so the guest can never enter someone else's account
@@ -1014,7 +1118,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       provider: "guest",
       isGuest: true,
     });
-    setLoading(false);
+    setAuthActionLoading(false);
   }, []);
 
   const switchAccountForSharedLink = useCallback(async () => {
@@ -1158,6 +1262,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         user,
         firebaseUser,
         loading,
+        authActionLoading,
         isGuest,
         isInvitationMode,
         isCreator,
@@ -1187,6 +1292,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }}
     >
       {children}
+
+      {/* Floating Auth Error Banner when already inside app (Guest/ProfileMenu/Modals) */}
+      {authError && user && !(pendingSharedTarget && sharedLinkAuthRequired) && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[10000] w-[calc(100%-2rem)] max-w-md p-3.5 rounded-2xl bg-red-950/95 border border-red-500/45 text-red-100 text-xs shadow-2xl backdrop-blur-xl flex items-start gap-3 animate-fadeIn">
+          <div className="flex-1 space-y-2">
+            <p className="leading-relaxed font-medium">{authError}</p>
+            {typeof window !== "undefined" && window.self !== window.top && (
+              <a
+                href={window.location.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white text-black font-bold text-[11px] hover:bg-zinc-200 transition-colors"
+              >
+                Ouvrir dans un nouvel onglet
+              </a>
+            )}
+          </div>
+          <button
+            onClick={clearAuthError}
+            className="text-red-300 hover:text-white text-xs px-2 py-1 rounded-lg bg-red-900/40 flex-shrink-0 transition-colors"
+            title="Fermer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
 
       {/* Liquid Glass Email / Password Google Auth Sync Modal */}

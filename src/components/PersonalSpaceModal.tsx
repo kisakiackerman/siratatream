@@ -101,7 +101,7 @@ export default function PersonalSpaceModal({
   onOpenIslamicHub,
   onOpenCreatorStudio,
 }: PersonalSpaceModalProps) {
-  const { user, firebaseUser, isGuest, isCreator, userSpace, signInWithGoogle, signInWithApple, openEmailSyncModal, signOut, updateUserSpace } = useAuth();
+  const { user, firebaseUser, isGuest, isCreator, userSpace, authActionLoading, signInWithGoogle, signInWithApple, openEmailSyncModal, signOut, updateUserSpace } = useAuth();
   const { activeProfile } = useViewerProfile();
   const [activeTab, setActiveTab] = useState<"overview" | "videos" | "favorites" | "history" | "bookmarks" | "notes" | "preferences">("overview");
 
@@ -392,8 +392,9 @@ export default function PersonalSpaceModal({
                   <span>Email</span>
                 </button>
                 <button
-                  onClick={signInWithGoogle}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white hover:bg-zinc-100 text-black text-xs font-bold transition-all shadow-md active:scale-95"
+                  onClick={() => signInWithGoogle()}
+                  disabled={authActionLoading}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white hover:bg-zinc-100 text-black text-xs font-bold transition-all shadow-md active:scale-95 disabled:opacity-60"
                 >
                   <svg className="w-3.5 h-3.5" viewBox="0 0 24 24">
                     <path
@@ -550,8 +551,9 @@ export default function PersonalSpaceModal({
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
-                      onClick={signInWithGoogle}
-                      className="flex items-center gap-2 px-4 py-2 bg-white hover:bg-zinc-100 text-black text-xs font-bold rounded-full transition-all shadow-lg active:scale-95 whitespace-nowrap"
+                      onClick={() => signInWithGoogle()}
+                      disabled={authActionLoading}
+                      className="flex items-center gap-2 px-4 py-2 bg-white hover:bg-zinc-100 text-black text-xs font-bold rounded-full transition-all shadow-lg active:scale-95 whitespace-nowrap disabled:opacity-60"
                     >
                       <svg className="w-4 h-4" viewBox="0 0 24 24">
                         <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
@@ -1409,8 +1411,9 @@ export default function PersonalSpaceModal({
                     </button>
 
                     <button
-                      onClick={signInWithGoogle}
-                      className="w-full flex items-center justify-center gap-2 bg-white hover:bg-zinc-200 text-black font-bold py-3 rounded-full transition-all text-xs shadow-lg active:scale-98"
+                      onClick={() => signInWithGoogle()}
+                      disabled={authActionLoading}
+                      className="w-full flex items-center justify-center gap-2 bg-white hover:bg-zinc-200 text-black font-bold py-3 rounded-full transition-all text-xs shadow-lg active:scale-98 disabled:opacity-60"
                     >
                       <svg className="w-4 h-4" viewBox="0 0 24 24">
                         <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />

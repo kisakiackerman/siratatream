@@ -44,7 +44,6 @@ function CatalogGridCard({
   onInfo: (id: string) => void;
   onPlay: (id: string) => void;
 }) {
-  const [isHovered, setIsHovered] = useState(false);
   const isTarawih = item.channel === "Récitations Haramain" || item.categories.includes("Coran");
   const reciter = isTarawih ? getReciterForItem(item.title, item.description, item.channel) : null;
   const isNew = item.year >= 2025 || item.score >= 97;
@@ -52,8 +51,6 @@ function CatalogGridCard({
   return (
     <div
       onClick={() => onInfo(item.id)}
-      onPointerEnter={() => setIsHovered(true)}
-      onPointerLeave={() => setIsHovered(false)}
       className="video-thumb-interactive group relative flex flex-col rounded-2xl liquid-glass-card hover:bg-white/10 border border-white/18 hover:border-emerald-400/40 shadow-xl cursor-pointer"
     >
       {/* Image format portrait vertical */}
@@ -64,7 +61,7 @@ function CatalogGridCard({
           alt={item.title}
           imageClassName="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
           fallbackImage={reciter?.photoUrl || "/images/sheikh_ali_jaber.jpg"}
-          isHovered={isHovered}
+          isHovered={false}
           videoUrl={item.videoUrl}
         />
 

@@ -200,6 +200,7 @@ export function parseDurationSeconds(dur: string | undefined): number {
 
 class DailyChannelSyncAgent {
   private isRunning: boolean = false;
+  private startupTimer: NodeJS.Timeout | null = null;
   private intervalTimer: NodeJS.Timeout | null = null;
   private exportedVideos: Map<string, ExportedVideo> = new Map();
   private logs: AgentSyncLog[] = [];
@@ -267,15 +268,18 @@ class DailyChannelSyncAgent {
   public startScheduler() {
     // Planification quotidienne (chaque jour = 24 heures)
     const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;
-    
+
+    this.stopScheduler();
+
     // Déclencher une vérification silencieuse 15 secondes après le démarrage
-    setTimeout(() => {
-      this.runSilentSync("Démarrage automatique du serveur");
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = null;
+      void this.runSilentSync("Démarrage automatique du serveur");
     }, 15000);
 
     // Répéter toutes les 24 heures sans interruption
     this.intervalTimer = setInterval(() => {
-      this.runSilentSync("Exécution quotidienne programmée");
+      void this.runSilentSync("Exécution quotidienne programmée");
     }, TWENTY_FOUR_HOURS);
 
     this.nextRunTime = new Date(Date.now() + TWENTY_FOUR_HOURS).toISOString();
@@ -283,16 +287,56 @@ class DailyChannelSyncAgent {
   }
 
   public stopScheduler() {
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+    }
     if (this.intervalTimer) {
       clearInterval(this.intervalTimer);
       this.intervalTimer = null;
     }
   }
 
+  private isNetworkFailure(err: unknown): boolean {
+    const msg = (err instanceof Error ? err.message : String(err || "")).toLowerCase();
+    const causeCode = String((err as any)?.cause?.code || (err as any)?.code || "").toUpperCase();
+    return (
+      msg.includes("fetch failed") ||
+      msg.includes("network") ||
+      msg.includes("timeout") ||
+      msg.includes("aborted") ||
+      causeCode === "ENOTFOUND" ||
+      causeCode === "ECONNREFUSED" ||
+      causeCode === "ECONNRESET" ||
+      causeCode === "ETIMEDOUT" ||
+      causeCode === "EAI_AGAIN" ||
+      causeCode === "ENETUNREACH" ||
+      causeCode === "EHOSTUNREACH"
+    );
+  }
+
+  private async isYouTubeReachable(): Promise<boolean> {
+    try {
+      const res = await fetch("https://www.youtube.com/generate_204", {
+        method: "HEAD",
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        },
+        signal: AbortSignal.timeout(4000),
+      });
+      return res.ok || res.status === 204 || res.status === 405;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Crawle une chaîne YouTube spécifique pour extraire les vidéos
    */
-  private async crawlChannelVideos(channel: MonitoredChannel): Promise<Array<{ id: string; title: string; duration: string; durationSeconds: number }>> {
+  private async crawlChannelVideos(channel: MonitoredChannel): Promise<{
+    videos: Array<{ id: string; title: string; duration: string; durationSeconds: number }>;
+    networkFailed: boolean;
+  }> {
     const results: Array<{ id: string; title: string; duration: string; durationSeconds: number }> = [];
     try {
       const res = await fetch(`${channel.url}/videos`, {
@@ -300,13 +344,14 @@ class DailyChannelSyncAgent {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
           "Accept-Language": "fr-FR,fr;q=0.9",
         },
+        signal: AbortSignal.timeout(8000),
       });
-      if (!res.ok) return results;
+      if (!res.ok) return { videos: results, networkFailed: false };
 
       const html = await res.text();
       const apiKeyMatch = html.match(/"INNERTUBE_API_KEY":"(.*?)"/);
       const dataMatch = html.match(/var ytInitialData = ({.*?});<\/script>/s) || html.match(/ytInitialData = ({.*?});/s);
-      if (!dataMatch) return results;
+      if (!dataMatch) return { videos: results, networkFailed: false };
 
       const initialData = JSON.parse(dataMatch[1]);
       const seenIds = new Set<string>();
@@ -364,6 +409,7 @@ class DailyChannelSyncAgent {
               context: { client: { clientName: "WEB", clientVersion: "2.20260910.01.00", hl: "fr", gl: "FR" } },
               continuation: token,
             }),
+            signal: AbortSignal.timeout(6000),
           });
           if (resp.ok) {
             const contData = await resp.json();
@@ -373,10 +419,14 @@ class DailyChannelSyncAgent {
           // Ignore pagination network issues
         }
       }
+      return { videos: results, networkFailed: false };
     } catch (err: any) {
-      console.error(`[Agent] Erreur crawl ${channel.name}:`, err.message);
+      if (this.isNetworkFailure(err)) {
+        return { videos: results, networkFailed: true };
+      }
+      console.warn(`[Agent] Avertissement crawl ${channel.name}:`, err?.message || err);
+      return { videos: results, networkFailed: false };
     }
-    return results;
   }
 
   /**
@@ -400,8 +450,32 @@ class DailyChannelSyncAgent {
     let ignoredUnderTenCount = 0;
 
     try {
+      const youtubeReachable = await this.isYouTubeReachable();
+      if (!youtubeReachable) {
+        this.logs.unshift({
+          id: `sync_${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          status: "success",
+          channelsChecked: 0,
+          newVideosExported: 0,
+          videosUnderTenMinIgnored: 0,
+          details: `${triggerSource} : synchronisation différée (réseau externe YouTube indisponible dans cet environnement, catalogue local conservé).`,
+        });
+        this.persistData();
+        return { newExportedCount: 0, ignoredUnderTenCount: 0, totalChannels: MONITORED_CHANNELS.length };
+      }
+
+      let consecutiveNetworkFailures = 0;
       for (const ch of MONITORED_CHANNELS) {
-        const videos = await this.crawlChannelVideos(ch);
+        const { videos, networkFailed } = await this.crawlChannelVideos(ch);
+        if (networkFailed) {
+          consecutiveNetworkFailures++;
+          if (consecutiveNetworkFailures >= 2) {
+            break;
+          }
+          continue;
+        }
+        consecutiveNetworkFailures = 0;
 
         for (const v of videos) {
           // Vérifier si la vidéo est déjà connue
