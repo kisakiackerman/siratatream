@@ -23,7 +23,6 @@ import {
   inputSanitizerMiddleware,
 } from "./src/middleware/security.ts";
 import { dailyChannelSyncAgent } from "./src/server/dailyChannelSyncAgent.ts";
-import { rawCatalog } from "./src/data/catalog.ts";
 
 dotenv.config();
 
@@ -34,8 +33,8 @@ process.on("uncaughtException", (err) => {
   console.error("Uncaught Exception:", err);
 });
 
-// Enregistrer les vidéos déjà connues du catalogue pour que l'agent n'exporte que les NOUVELLES vidéos
-dailyChannelSyncAgent.registerKnownCatalogIds(rawCatalog.map((c) => c.youtubeId));
+// Enregistrer les vidéos déjà connues du catalogue sans embarquer le catalogue complet dans le bundle serveur
+dailyChannelSyncAgent.registerKnownCatalogIdsFromDisk();
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;

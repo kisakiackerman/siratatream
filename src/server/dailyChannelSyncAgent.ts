@@ -265,6 +265,44 @@ class DailyChannelSyncAgent {
     }
   }
 
+  public registerKnownCatalogIdsFromDisk() {
+    try {
+      const dataDir = path.join(process.cwd(), "src", "data");
+      if (fs.existsSync(dataDir)) {
+        const files = fs.readdirSync(dataDir).filter((f) => f.endsWith(".ts"));
+        const idPatterns = [
+          /youtubeId\s*:\s*["']([A-Za-z0-9_-]{11})["']/g,
+          /["']youtubeId["']\s*:\s*["']([A-Za-z0-9_-]{11})["']/g,
+          /i\.ytimg\.com\/vi\/([A-Za-z0-9_-]{11})\//g,
+        ];
+        for (const file of files) {
+          const content = fs.readFileSync(path.join(dataDir, file), "utf-8");
+          for (const regex of idPatterns) {
+            regex.lastIndex = 0;
+            let match: RegExpExecArray | null;
+            while ((match = regex.exec(content)) !== null) {
+              this.knownCatalogIds.add(match[1]);
+            }
+          }
+        }
+      }
+
+      const durationsFile = path.join(process.cwd(), "all_channels_durations.json");
+      if (fs.existsSync(durationsFile)) {
+        const parsed = JSON.parse(fs.readFileSync(durationsFile, "utf-8"));
+        if (parsed && typeof parsed === "object") {
+          for (const key of Object.keys(parsed)) {
+            if (/^[A-Za-z0-9_-]{11}$/.test(key)) {
+              this.knownCatalogIds.add(key);
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal if static source files are unavailable at runtime
+    }
+  }
+
   public startScheduler() {
     // Planification quotidienne (chaque jour = 24 heures)
     const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;

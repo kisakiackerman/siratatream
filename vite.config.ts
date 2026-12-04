@@ -15,12 +15,16 @@ export default defineConfig(() => {
     build: {
       target: 'esnext',
       cssCodeSplit: true,
+      chunkSizeWarningLimit: 5000,
       rollupOptions: {
         output: {
           manualChunks: {
             'vendor-react': ['react', 'react-dom'],
             'vendor-motion': ['motion'],
             'vendor-icons': ['lucide-react'],
+            'vendor-firebase': ['firebase/app', 'firebase/auth', 'firebase/firestore'],
+            'vendor-three': ['three'],
+            'vendor-supabase': ['@supabase/supabase-js'],
           },
         },
       },
